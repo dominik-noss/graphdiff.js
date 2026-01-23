@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Runner</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    /* popup is blank */
+    html,body{margin:0;padding:0;background:#fff;color:#000;font:12px system-ui;}
+  </style>
+</head>
+<body>
+<script>
+(function(){
+  // --- Cross-origin comms---------------------------------------------
+  // The crawler popup must be cross-origin from the analysis view (different port/domain/protocol).
+  // used is postMessage to talk back to the opener across origins. If someone misconfigures and
+  //serves both on the same origin, we sever window.opener to prevent traversal noise and
+  // then fall back to BroadcastChannel for delivery.
+
+  const params = new URLSearchParams(location.search);
+  const inc  = params.get('inc');
+  const file = params.get('file');
+  const state= params.get('state') === '1' ? 1 : 0;
+  const sid  = params.get('sid') || ('sid_'+Date.now());
+  const cb   = params.get('cb') || Date.now();
+  const autoCloseFlag = params.get('autoclose') === '1';
+
+  const paramAnalysisOrigin = params.get('analysisOrigin');
+
+  //derive the opener/analysis origin from the referrer if available.
+  let referrerOrigin = null;
+  try {
+    if (document.referrer) referrerOrigin = new URL(document.referrer).origin;
+  } catch {}
+
+  // This is the origin targeted in postMessage. Prefer explicit param, then referrer.
+//fallback to '*' only if it cannot be determined
+  const targetOrigin = paramAnalysisOrigin || referrerOrigin || '*';
+
+  //are we same-origin with our opener? We shouldnt be. If yes, sever opener to avoid traversal.
+  const sameOriginWithOpener = (referrerOrigin && referrerOrigin === location.origin);
+
+  // BroadcastChannel only helps when same-origin. Cross-origin pages will not see it.
+  let bc = null;
+  if (sameOriginWithOpener) {
+    try { bc = new BroadcastChannel(sid); } catch {}
+  }
+
+  // If same-origin, proactively null out opener BEFORE loading vendor code so it can’t be traversed.
+  if (sameOriginWithOpener) {
+    console.warn('[crawler-popup] WARNING: popup is same-origin with the analysis view. ' +
+                 'Severing window.opener to prevent DOM traversal noise. ' +
+                 'Please host the analysis view and crawler on different origins (e.g., ports).');
+    try { window.opener = null; } catch {}
+    // In some browsers the property may not be writable, try a defensive define (ignore errors).
+    try {
+      Object.defineProperty(window, 'opener', {
+        get: () => null,
+        set: () => {},
+        configurable: false
+      });
+    } catch {}
+  }
+
+
+  //build target URL relative to this popups location
+  const base = new URL('../filetemplates/', location.href);
+  const targetURL = new URL(file, base);
+  targetURL.searchParams.set('state', state);
+  targetURL.searchParams.set('cb', cb);
+
+  function sendToOpener(msg) {
+    //use postMessage if we still have an opener (cross-origin friendly).
+    try {
+      if (window.opener && typeof window.opener.postMessage === 'function') {
+        window.opener.postMessage(msg, targetOrigin);
+        return true;
+      }
+    } catch {}
+    //fallback (misconfigured same-origin case): BroadcastChannel !
+    try {
+      if (bc) { bc.postMessage(msg); return true; }
+    } catch {}
+    console.error('[crawler-popup] Unable to deliver result: no opener and no BroadcastChannel.');
+    return false;
+  }
+
+  function sendResult(graph) {
+    const msg = { type: 'CRAWL_RESULT', state, sid, graph };
+    sendToOpener(msg);
+    if (autoCloseFlag) setTimeout(() => { try { window.close(); } catch {} }, 50);
+  }
+
+  //XHR capture (will capture vendor upload to /capture)
+  function installXhrCapture() {
+    const Original = window.XMLHttpRequest;
+    if (Original && !Original.__xslPatched) {
+      function Wrapped(){
+        const xhr = new Original();
+        const origOpen = xhr.open, origSend = xhr.send;
+        let _url = '';
+        xhr.open = function(method, url, ...rest){
+          _url = url || '';
+          return origOpen.call(this, method, url, ...rest);
+        };
+        xhr.send = function(body){
+          try {
+            if (_url.includes('/capture')) {
+              try {
+                const chunk = JSON.parse(typeof body === 'string' ? body : '{}');
+                if (chunk && chunk.chunk_type === 'completegraph' && chunk.wrapped_items && chunk.wrapped_items[0]) {
+                  const graph = chunk.wrapped_items[0];
+                  sendResult(graph);
+                }
+              } catch(e){}
+              return; //do not actually send to server though
+            }
+          } catch(e){}
+          return origSend.call(this, body);
+        };
+        return xhr;
+      }
+      Wrapped.__xslPatched = true;
+      window.XMLHttpRequest = Wrapped;
+    }
+  }
+  installXhrCapture();
+
+  //load inclusion method, substitute {{ url | safe }}, attach listeners, run it
+  async function loadAndRunInclusion() {
+    const res = await fetch(`../inclusionmethods/${inc}`, { cache: 'no-store' });
+    let html = await res.text();
+    html = html.replace("{{ url | safe }}", targetURL.toString());
+
+    //replace document with inclusion method content
+    document.open();
+    document.write(html);
+    document.close();
+
+    //reinstall XHR capture after document.write
+    installXhrCapture();
+
+    //a moment to create XSL_inclusionMethod
+    await new Promise(r => setTimeout(r, 20));
+
+    const el = window.XSL_inclusionMethod;
+    if (!el) return;
+
+    //getting minimal event snapshots on the element
+    if (!el.XSL_events) el.XSL_events = {};
+    const EVENT_SET = [
+      'load','error','canplay','loadeddata','loadedmetadata','progress','readystatechange',
+      'play','pause','ended','abort','timeout','open','message','close'
+    ];
+    const makeHandler = (name) => (ev) => {
+      if (!el.XSL_events[name]) el.XSL_events[name] = [];
+      try {
+        el.XSL_events[name].push({
+          type: ev.type,
+          AT_TARGET: ev.AT_TARGET ?? 2,
+          BUBBLING_PHASE: ev.BUBBLING_PHASE ?? 3,
+          CAPTURING_PHASE: ev.CAPTURING_PHASE ?? 1,
+          NONE: ev.NONE ?? 0
+        });
+      } catch {}
+    };
+    for (const evName of EVENT_SET) {
+      try { el.addEventListener(evName, makeHandler(evName), { passive: true, capture: false }); } catch {}
+    }
+
+    if (typeof window.XSL_runInclusionMethod === 'function') window.XSL_runInclusionMethod();
+
+    //expose inclusion subtree so it remains reachable when crawling from window
+    window.XSL_root = { XSL_inclusionMethod: el };
+  }
+
+  //make currentScript visible to vendor
+  window.currentScript = { src: location.href };
+  try { window.eval('var currentScript = window.currentScript;'); } catch {}
+
+  window.CRAWLER_CONFIG = {
+   
+    entrypoint: "window",
+    mode: "async",
+
+    serverURL: `${location.origin}/capture`,
+    logURL: '',
+    beaconURL: '',
+
+    //quiet logs
+    localLogLevel: 1,
+    serverLogLevel: 0,
+    alertLogLevel: 0,
+    domLogLevel: 0,
+
+    maximumTraversalDepth: 5,
+    stopCrawlingUponEmptyQueue: true,
+    traversePrototypes: false,
+
+    discoveryMethodForIn: false,
+    discoveryMethodOwnPropertyNames: true,
+    discoveryMethodReflectOwnKeys: false,
+
+    discoveryMethodOwnPropertyDescriptors: false,
+    discoveryMethodOwnPropertySymbols: false,
+    discoveryMethodKeys: false,
+    discoveryMethodEntries: false,
+    discoveryMethodLengthProperty: false,
+    discoveryMethodHistoricals: false,
+    discoveryMethodClassGetMethods: false,
+    discoveryMethodClassGetFields: false,
+    discoveryMethodIndexChar: false,
+    discoveryMethodSymbolUnscopables: false,
+    discoveryMethodNewEnumerator: false,
+    discoveryMethodGetPrototypeOf: false,
+
+    asyncMaxObjectsPerStep: 120,
+    asyncMaxDurationPerStep: 500,
+    skipUnreadables: true,
+    skipUndefined: true,
+    skipNonDeterministics: true,
+    skipHtmlAndTextProperties: true,
+    skipAboutBlankDOMs: true,
+  };
+
+  (async () => {
+    // run inclusion first
+    await loadAndRunInclusion();
+
+    //small delay so events like load/canplay can fire
+    await new Promise(r => setTimeout(r, 250));
+
+    //define currentScript for the vendor explicitly to its own src
+    const vSrc = '../vendor/crawler-standalone.js';
+    const pre = document.createElement('script');
+    pre.text = `var currentScript = { src: ${JSON.stringify(new URL(vSrc, location.href).toString())} };`;
+    document.head.appendChild(pre);
+
+    //load the unmodified vendor crawler
+    const s = document.createElement('script');
+    s.src = vSrc;
+    s.async = true;
+    document.head.appendChild(s);
+  })();
+})();
+</script>
+</body>
+</html>
+
+
+
+
+
